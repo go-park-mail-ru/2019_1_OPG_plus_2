@@ -3,8 +3,10 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strconv"
+	"strings"
 
-	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 var (
@@ -22,12 +24,34 @@ func Open() (err error) {
 	if dbObj != nil {
 		return AlreadyInit
 	}
-	dbObj, err = sql.Open("mysql", username+":"+password+"@tcp("+host+":"+port+")/")
+	dbObj, err = sql.Open("pgx", dsn())
 	if err != nil {
 		return
 	}
 	err = dbObj.Ping()
 	return
+}
+
+// Of several comma-separated hosts the primary is used.
+func dsn() string {
+	quote := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	params := []string{"target_session_attrs=read-write", "connect_timeout=5"}
+	for _, param := range [][2]string{{"host", host}, {"port", port}, {"user", username}, {"password", password}, {"dbname", dbName}} {
+		if param[1] != "" {
+			params = append(params, param[0]+"='"+quote.Replace(param[1])+"'")
+		}
+	}
+	return strings.Join(params, " ")
+}
+
+// Queries are written with "?", Postgres takes $1, $2, ...
+func rebind(query string) string {
+	parts := strings.Split(query, "?")
+	result := parts[0]
+	for i, part := range parts[1:] {
+		result += "$" + strconv.Itoa(i+1) + part
+	}
+	return result
 }
 
 func Close() error {
@@ -39,7 +63,7 @@ func QueryRow(query string, args ...interface{}) (*sql.Row, error) {
 		return nil, NotInit
 	}
 
-	return dbObj.QueryRow(query, args...), nil
+	return dbObj.QueryRow(rebind(query), args...), nil
 }
 
 func Query(query string, args ...interface{}) (*sql.Rows, error) {
@@ -47,7 +71,7 @@ func Query(query string, args ...interface{}) (*sql.Rows, error) {
 		return nil, NotInit
 	}
 
-	return dbObj.Query(query, args...)
+	return dbObj.Query(rebind(query), args...)
 }
 
 func Exec(query string, args ...interface{}) (sql.Result, error) {
@@ -56,7 +80,7 @@ func Exec(query string, args ...interface{}) (sql.Result, error) {
 		return emptyResult, NotInit
 	}
 
-	return dbObj.Exec(query, args...)
+	return dbObj.Exec(rebind(query), args...)
 }
 
 func isExists(dbName string, tableName string, where string, args ...interface{}) (id int64, err error) {
@@ -75,17 +99,19 @@ func isExists(dbName string, tableName string, where string, args ...interface{}
 }
 
 func insert(dbName string, tableName string, cols string, values string, args ...interface{}) (int64, error) {
-	result, err := Exec("INSERT INTO "+dbName+"."+tableName+" ("+cols+") VALUES ("+values+")", args...)
+	row, err := QueryRow("INSERT INTO "+dbName+"."+tableName+" ("+cols+") VALUES ("+values+") RETURNING id", args...)
 	if err != nil {
 		return 0, err
 	}
 
-	return result.LastInsertId()
+	var id int64
+	err = row.Scan(&id)
+	return id, err
 }
 
 func findRowBy(dbName string, tableName string, cols string, where string, args ...interface{}) (*sql.Row, error) {
 	if where == "" {
-		where = "1"
+		where = "TRUE"
 	}
 	return QueryRow("SELECT "+cols+" FROM "+dbName+"."+tableName+" WHERE "+where, args...)
 }
@@ -98,7 +124,7 @@ func findRowBy(dbName string, tableName string, cols string, where string, args 
 // 	}
 //
 // 	if where == "" {
-// 		where = "1"
+// 		where = "TRUE"
 // 	}
 // 	return Query("SELECT "+cols+" FROM "+dbName+"."+tableName+" WHERE "+where, args...)
 // }
@@ -109,7 +135,7 @@ func updateBy(dbName string, tableName string, set string, where string, args ..
 	}
 
 	if where == "" {
-		where = "1"
+		where = "TRUE"
 	}
 	result, err := Exec("UPDATE "+dbName+"."+tableName+" SET "+set+" WHERE "+where, args...)
 	if err != nil {
@@ -125,7 +151,7 @@ func removeBy(dbName string, tableName string, where string, args ...interface{}
 	}
 
 	if where == "" {
-		where = "1"
+		where = "TRUE"
 	}
 	result, err := Exec("DELETE FROM "+dbName+"."+tableName+" WHERE "+where, args...)
 	if err != nil {
@@ -140,7 +166,7 @@ func truncate(dbName string, tableName string) error {
 		return NotInit
 	}
 
-	_, err := Exec("TRUNCATE TABLE " + dbName + "." + tableName)
+	_, err := Exec("TRUNCATE TABLE " + dbName + "." + tableName + " RESTART IDENTITY")
 	if err != nil {
 		return err
 	}

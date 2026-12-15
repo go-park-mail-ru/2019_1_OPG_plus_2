@@ -66,6 +66,7 @@ func parseVkConfig(v *viper.Viper, conf *OAuthConfig) {
 }
 
 type DbConfig struct {
+	Name              string `json:"name"`
 	AuthDbName        string `json:"auth_db_name"`
 	AuthUsersTable    string `json:"auth_users_table"`
 	CoreDbName        string `json:"core_db_name"`
@@ -83,6 +84,7 @@ type DbConfig struct {
 }
 
 func parseDbConfig(v *viper.Viper, conf *DbConfig) {
+	conf.Name = v.GetString("db.name")
 	conf.AuthDbName = v.GetString("db.auth_db_name")
 	conf.AuthUsersTable = v.GetString("db.auth_users_table")
 	conf.CoreDbName = v.GetString("db.core_db_name")

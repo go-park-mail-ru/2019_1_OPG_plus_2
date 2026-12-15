@@ -2,12 +2,15 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 
-	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"2019_1_OPG_plus_2/internal/pkg/models"
 )
+
+const uniqueViolation = "23505"
 
 type AuthData struct {
 	Id       int64  `json:"id"`
@@ -90,10 +93,9 @@ func AuthUpdateData(data AuthData) error {
 	}
 
 	_, err = updateBy(AuthDbName, AuthUsersTable, "username = ?, email = ?", "id = ?", data.Username, data.Email, data.Id)
-	if mysqlError, ok := err.(*mysql.MySQLError); ok {
-		if mysqlError.Number == 1062 {
-			return models.AlreadyExists
-		}
+	var pgError *pgconn.PgError
+	if errors.As(err, &pgError) && pgError.Code == uniqueViolation {
+		return models.AlreadyExists
 	}
 	return err
 }

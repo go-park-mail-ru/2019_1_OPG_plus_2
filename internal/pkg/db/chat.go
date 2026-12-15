@@ -32,7 +32,7 @@ func CreateMessage(data models.ChatMessage) (models.ChatMessage, error) {
     }
 
     data.Id, err = insert(ChatDbName, ChatMessagesTable, "created, user_id, type_id, content", "?, ?, ?, ?",
-        time.Time(data.Date), userId, typeId, data.Content)
+        time.Time(data.Date).UTC(), userId, typeId, data.Content)
     return data, err
 }
 
@@ -58,19 +58,14 @@ func GetMessages(limit, offset int64) (chatMessages []models.ChatMessage, count 
     defer rows.Close()
     for rows.Next() {
         chatMessage := models.ChatMessage{}
-        var strDate string
+        var date time.Time
         err = rows.Scan(&chatMessage.Id, &chatMessage.Username, &chatMessage.Avatar,
-            &strDate, &chatMessage.Type, &chatMessage.Content)
+            &date, &chatMessage.Type, &chatMessage.Content)
         if err != nil {
             return
         }
 
-        var timeDate time.Time
-        timeDate, err = time.Parse("2006-01-02 15:04:05", strDate)
-        if err != nil {
-            return
-        }
-        chatMessage.Date = models.JSONTime(timeDate)
+        chatMessage.Date = models.JSONTime(date)
 
         chatMessages = append(chatMessages, chatMessage)
     }

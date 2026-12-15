@@ -15,6 +15,7 @@ docker run -d \
            --network=opg-net \
            --network-alias=colors-db \
            --restart=always \
-           -p ${port}:3306 \
+           -p ${port}:5432 \
+           -e POSTGRES_PASSWORD=root \
            --name colors-db colors-db >> ~/docker.log && \
 echo [DATABASE] Database is now running at: ${port}

@@ -8,6 +8,7 @@ var host = config.Db.Host
 var port = config.Db.Port
 var username = config.Db.Username
 var password = config.Db.Password
+var dbName = config.Db.Name
 
 var AuthDbName = config.Db.AuthDbName
 var AuthUsersTable = config.Db.AuthUsersTable
