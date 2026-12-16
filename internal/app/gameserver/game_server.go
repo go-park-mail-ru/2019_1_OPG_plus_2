@@ -8,7 +8,7 @@ import (
 	"net/http"
 )
 
-var service = gameservice.NewService(tsLogger.NewLogger())
+var service = gameservice.NewService(tsLogger.Logger)
 
 func Start() error {
 	router := mux.NewRouter()
