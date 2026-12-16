@@ -47,7 +47,10 @@ func NewClient(room *Room, conn *websocket.Conn) *Client {
 
 func (c *Client) readPump() {
 	defer func() {
-		c.room.unregister <- c
+		select {
+		case c.room.unregister <- c:
+		case <-c.room.done:
+		}
 		_ = c.conn.Close()
 	}()
 	c.conn.SetReadLimit(maxMessageSize)
@@ -64,17 +67,14 @@ func (c *Client) readPump() {
 	for {
 		_, message, err := c.conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				c.room.alertChan <- c
-				return
-			}
-			break
+			return
 		}
 		message = bytes.TrimSpace(bytes.Replace(message, newline, space, -1))
 
-		c.room.messageHandler <- Message{
-			msg:      message,
-			feedback: c,
+		select {
+		case c.room.messageHandler <- Message{msg: message, feedback: c}:
+		case <-c.room.done:
+			return
 		}
 	}
 }
@@ -97,13 +97,11 @@ func (c *Client) writePump() {
 			if !ok {
 				// The room closed the channel.
 				_ = c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				c.room.alertChan <- c
 				return
 			}
 
 			w, err := c.conn.NextWriter(websocket.TextMessage)
 			if err != nil {
-				c.room.alertChan <- c
 				return
 			}
 			_, _ = w.Write(message)
@@ -121,7 +119,6 @@ func (c *Client) writePump() {
 		case <-ticker.C:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				c.room.alertChan <- c
 				return
 			}
 		}

@@ -146,6 +146,25 @@ func (g *GameModel) IsRunning() bool {
 	return g.running
 }
 
+func (g *GameModel) HasPlayer(username string) bool {
+	for _, player := range g.players {
+		if player.Username == username {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GameModel) RemovePlayer(username string) {
+	var players []models.RoomPlayer
+	for _, player := range g.players {
+		if player.Username != username {
+			players = append(players, player)
+		}
+	}
+	g.players = players
+}
+
 func (g *GameModel) GetField() [][]string {
 	return g.field.data
 }

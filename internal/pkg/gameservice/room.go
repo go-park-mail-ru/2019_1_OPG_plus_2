@@ -4,6 +4,7 @@ import (
 	"2019_1_OPG_plus_2/internal/pkg/db"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"2019_1_OPG_plus_2/internal/pkg/models"
@@ -22,126 +23,150 @@ type Room struct {
 	id        string
 	hub       *Hub
 	clients   map[*Client]bool
+	connsNum  atomic.Int32
 	timer     *time.Timer
 
-	// channel which messages are broadcasted from
+	// The channels are unbuffered to keep the order of events of one client.
 	messageHandler chan Message
+	register       chan *Client
+	unregister     chan *Client
 
-	// Register requests from the clients.
-	register chan *Client
-
-	// Unregister requests from clients.
-	unregister chan *Client
-
-	alertChan chan *Client
+	closeRequest chan struct{}
+	done         chan struct{}
 
 	maxPlayersNum     int
 	currentPlayersNum int
-	win               bool
+	finished          bool
 }
 
 func newRoom(hub *Hub, id string) *Room {
 	r := &Room{
-		hub:               hub,
-		id:                id,
-		messageHandler:    make(chan Message, 1024),
-		register:          make(chan *Client, 2),
-		unregister:        make(chan *Client, 2),
-		alertChan:         make(chan *Client),
-		clients:           make(map[*Client]bool),
-		maxPlayersNum:     2,
-		currentPlayersNum: 0,
-		win:               false,
-		timer:             time.NewTimer(timeToKillRoom),
+		hub:            hub,
+		id:             id,
+		messageHandler: make(chan Message),
+		register:       make(chan *Client),
+		unregister:     make(chan *Client),
+		closeRequest:   make(chan struct{}, 1),
+		done:           make(chan struct{}),
+		clients:        make(map[*Client]bool),
+		maxPlayersNum:  2,
+		timer:          time.NewTimer(timeToKillRoom),
 	}
 	r.gameModel = NewGameModel(r)
 	return r
 }
 
 func (r *Room) Run() {
-	defer func() {
-		r.timer.Stop()
-	}()
-	for {
+	defer r.shutdown()
+	for !r.finished {
 		select {
 		case client := <-r.register:
-			r.hub.service.Log.LogTrace("Room %v: client registered: %v", r.id, client.conn.RemoteAddr())
-			r.timer.Reset(timeToKillRoom)
-			if !(r.currentPlayersNum >= r.maxPlayersNum) {
-				r.clients[client] = true
-				r.currentPlayersNum++
-			}
+			r.hub.service.Log.LogTrace("Room %v: client connected: %v", r.id, client.conn.RemoteAddr())
+			r.resetTimer()
+			r.clients[client] = true
+			r.connsNum.Add(1)
 		case client := <-r.unregister:
-			r.hub.service.Log.LogTrace("Room %v: client unregistered: %v", r.id, client.username)
-			r.timer.Reset(timeToKillRoom)
-			if _, ok := r.clients[client]; ok {
-				delete(r.clients, client)
-				close(client.send)
-				r.currentPlayersNum--
-			}
-		case client := <-r.alertChan:
-			r.hub.service.Log.LogTrace("Room %v: client alert: %v", r.id, client.username)
-			r.timer.Reset(timeToKillRoom)
-			delete(r.clients, client)
-			for k := range r.clients {
-				if k != client {
-					bcMsg := NewBroadcastEventMessage("win", map[string]interface{}{
-						"winner": models.RoomPlayer{
-							Avatar:   k.avatar,
-							Username: k.username,
-						},
-					})
-					breakMsg, _ := json.Marshal(&bcMsg)
-					r.broadcastMsg(breakMsg)
-					r.hub.closeRoom(r.id)
-				}
-			}
+			r.hub.service.Log.LogTrace("Room %v: client disconnected: %v", r.id, client.username)
+			r.resetTimer()
+			r.disconnect(client)
 		case message := <-r.messageHandler:
-			r.hub.service.Log.LogTrace("Room %v: message: %+v", r.id, message)
-			r.timer.Reset(timeToKillRoom)
+			r.resetTimer()
+			if !r.clients[message.feedback] {
+				continue
+			}
 			m, err := r.handleMessage(message)
 			if err != nil {
-				var bMsg = NewBroadcastErrorMessage(err.Error())
-				errorMsg, _ := json.Marshal(&bMsg)
-				message.feedback.send <- errorMsg
-			} else {
+				r.send(message.feedback, NewBroadcastErrorMessage(err.Error()))
+			} else if m != nil {
 				r.broadcastMsg(m)
-			}
-			if r.win {
-				r.hub.closeRoom(r.id)
 			}
 		case <-r.timer.C:
 			r.hub.service.Log.LogTrace("Room %v: timer fired", r.id)
-			r.hub.closeRoom(r.id)
-		case id := <-r.hub.closer:
-			r.hub.service.Log.LogTrace("Room %v: close", r.id)
-			r.timer.Reset(timeToKillRoom)
-			if id == r.id {
-				var cMsg = NewBroadcastEventMessage("room_close", fmt.Sprintf("room %q closes", r.id))
-				closeMsg, _ := json.Marshal(&cMsg)
-
-				for client := range r.clients {
-					client.send <- closeMsg
-					close(client.send)
-					delete(r.clients, client)
-					r.currentPlayersNum--
-				}
-				return
-			}
+			r.handleIdle()
+		case <-r.closeRequest:
+			r.finished = true
 		}
-		m, err := r.CheckReady()
-		if err == nil {
+		if m, err := r.CheckReady(); err == nil {
 			r.broadcastMsg(m)
 		}
 	}
 }
 
+func (r *Room) Close() {
+	select {
+	case r.closeRequest <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Room) shutdown() {
+	r.hub.service.Log.LogTrace("Room %v: close", r.id)
+	r.timer.Stop()
+	r.hub.detachRoom(r)
+	for client := range r.clients {
+		r.send(client, NewBroadcastEventMessage("room_close", fmt.Sprintf("room %q closes", r.id)))
+		r.drop(client)
+	}
+	close(r.done)
+}
+
+func (r *Room) resetTimer() {
+	if !r.timer.Stop() {
+		select {
+		case <-r.timer.C:
+		default:
+		}
+	}
+	r.timer.Reset(timeToKillRoom)
+}
+
+func (r *Room) handleIdle() {
+	if !r.gameModel.IsRunning() && len(r.clients) > 0 {
+		r.resetTimer()
+		return
+	}
+	r.finished = true
+}
+
+func (r *Room) drop(client *Client) {
+	delete(r.clients, client)
+	close(client.send)
+	r.connsNum.Add(-1)
+}
+
+func (r *Room) disconnect(client *Client) {
+	if !r.clients[client] {
+		return
+	}
+	r.drop(client)
+	if client.registered && !r.gameModel.IsRunning() {
+		r.gameModel.RemovePlayer(client.username)
+		r.currentPlayersNum = len(r.gameModel.players)
+	}
+}
+
+func (r *Room) send(client *Client, message interface{}) {
+	data, err := json.Marshal(message)
+	if err != nil {
+		r.hub.service.Log.LogErr("Room %v: %v", r.id, err)
+		return
+	}
+	r.sendRaw(client, data)
+}
+
+func (r *Room) sendRaw(client *Client, message []byte) {
+	select {
+	case client.send <- message:
+	default:
+		// The client doesn't read: readPump fails on the closed connection and unregisters it.
+		_ = client.conn.Close()
+	}
+}
+
 func (r *Room) broadcastMsg(message []byte) {
 	for client := range r.clients {
-		select {
-		case client.send <- message:
-		default:
-			r.alertChan <- client
+		if client.registered {
+			r.sendRaw(client, message)
 		}
 	}
 }
@@ -187,6 +212,9 @@ func (r *Room) performGameLogic(message Message) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if gameAction.User != message.feedback.username {
+		return nil, fmt.Errorf("you are not %q", gameAction.User)
+	}
 	if gameAction.User != r.gameModel.players[r.gameModel.whoseTurn].Username {
 		return nil, fmt.Errorf("it's not your turn")
 	}
@@ -211,7 +239,7 @@ func (r *Room) performGameLogic(message Message) ([]byte, error) {
 			"score_dec": -db.DefaultScoreDec,
 		})
 		msg, _ = json.Marshal(&u)
-		r.win = true
+		r.finished = true
 		return msg, nil
 	}
 
@@ -232,40 +260,66 @@ func (r *Room) performChatLogic(message Message) ([]byte, error) {
 
 func (r *Room) performRegisterLogic(message Message) ([]byte, error) {
 	r.hub.service.Log.LogTrace("Room %v: perform register logic", r.id)
-	if r.gameModel.IsReady() {
-		return nil, fmt.Errorf("game is already running")
+	client := message.feedback
+	if client.registered {
+		return nil, fmt.Errorf("already registered")
 	}
 	var registerMessage RegisterMessage
 	err := json.Unmarshal(message.msg, &registerMessage)
-
 	if err != nil {
 		return nil, err
 	}
 
-	found := false
-	for _, v := range r.gameModel.players {
-		if registerMessage.User == v.Username {
-			found = true
-		}
+	isReturned := r.gameModel.HasPlayer(registerMessage.User)
+	if !isReturned && len(r.gameModel.players) >= r.maxPlayersNum {
+		return nil, fmt.Errorf("room is full")
 	}
 
-	if message.feedback.registered || found {
-		return nil, fmt.Errorf("already registered")
+	client.username = registerMessage.User
+	client.avatar = registerMessage.Avatar
+	client.registered = true
+
+	if isReturned {
+		r.replaceClients(client)
+		if r.gameModel.IsRunning() {
+			// Only the returned player needs it: the others are already in the game.
+			r.sendRaw(client, message.msg)
+			r.send(client, r.readyMessage())
+			return nil, nil
+		}
+		return message.msg, nil
 	}
 
 	r.gameModel.players = append(r.gameModel.players, models.RoomPlayer{
 		Username: registerMessage.User,
 		Avatar:   registerMessage.Avatar,
 	})
-	message.feedback.username = registerMessage.User
-	message.feedback.avatar = registerMessage.Avatar
-	message.feedback.registered = true
-
+	r.currentPlayersNum = len(r.gameModel.players)
 	if len(r.gameModel.players) == r.maxPlayersNum {
 		r.gameModel.ready = true
 	}
 
 	return message.msg, nil
+}
+
+// A player has one connection, the latest.
+func (r *Room) replaceClients(current *Client) {
+	for client := range r.clients {
+		if client != current && client.registered && client.username == current.username {
+			r.send(client, NewBroadcastEventMessage("replaced", "the game is open in another tab"))
+			r.drop(client)
+		}
+	}
+}
+
+func (r *Room) readyMessage() *BroadcastEventMessage {
+	return NewBroadcastEventMessage("ready", map[string]interface{}{
+		"field":       r.gameModel.GetField(),
+		"locked":      r.gameModel.GetLocked(),
+		"players_num": r.currentPlayersNum,
+		"players":     r.gameModel.players,
+		"whose_turn":  r.gameModel.players[r.gameModel.whoseTurn].Username,
+	})
 }
 
 func (r *Room) CheckReady() ([]byte, error) {
@@ -276,14 +330,7 @@ func (r *Room) CheckReady() ([]byte, error) {
 		r.hub.service.Log.LogTrace("Room %v: ready", r.id)
 		r.gameModel.Init()
 		r.gameModel.running = true
-		var dat = NewBroadcastEventMessage("ready", map[string]interface{}{
-			"field":       r.gameModel.GetField(),
-			"locked":      r.gameModel.GetLocked(),
-			"players_num": r.currentPlayersNum,
-			"players":     r.gameModel.players,
-			"whose_turn":  r.gameModel.players[r.gameModel.whoseTurn].Username,
-		})
-		m, _ := json.Marshal(&dat)
+		m, _ := json.Marshal(r.readyMessage())
 		return m, nil
 	}
 	return nil, fmt.Errorf("not ready yet")

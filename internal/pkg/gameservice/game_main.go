@@ -54,7 +54,11 @@ func (s *Service) serveClientConnection(room *Room, w http.ResponseWriter, r *ht
 		return err
 	}
 	client := NewClient(room, conn)
-	client.room.register <- client
+	select {
+	case room.register <- client:
+	case <-room.done:
+		return conn.Close()
+	}
 
 	go client.writePump()
 	go client.readPump()
@@ -69,7 +73,7 @@ func (s *Service) GetRoom(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	room := s.Hub.rooms[id]
+	room := s.Hub.getRoom(id)
 	if room == nil {
 		models.Send(w, http.StatusNotFound, models.NotFound)
 		return
@@ -93,11 +97,12 @@ func (s *Service) ConnectionEndpoint(w http.ResponseWriter, r *http.Request) {
 		models.Send(w, http.StatusBadRequest, models.IncorrectQueryParams)
 		return
 	}
-	if s.Hub.rooms[id] == nil {
+	room := s.Hub.getRoom(id)
+	if room == nil {
 		s.upgrader.Error(w, r, http.StatusNotFound, fmt.Errorf("no room with id %v", id))
 		return
 	}
-	err := s.serveClientConnection(s.Hub.rooms[id], w, r)
+	err := s.serveClientConnection(room, w, r)
 	if err != nil {
 		s.Log.LogErr("CONNECTION FAILED")
 		s.upgrader.Error(w, r, http.StatusInternalServerError, err)
@@ -136,15 +141,13 @@ func (s *Service) DeleteRoom(w http.ResponseWriter, r *http.Request) {
 		models.Send(w, http.StatusBadRequest, models.IncorrectQueryParams)
 		return
 	}
-	s.Hub.mutex.RLock()
-	if s.Hub.rooms[id] == nil {
+	room := s.Hub.getRoom(id)
+	if room == nil {
 		models.Send(w, http.StatusNotFound, models.GetNotFoundRoomAnswer(id))
-		s.Hub.mutex.RUnlock()
 		return
 	}
-	s.Hub.mutex.RUnlock()
 	s.Log.LogTrace("CLOSING ROOM %q", id)
-	s.Hub.closeRoom(id)
+	room.Close()
 
 	models.Send(w, http.StatusOK, models.NewRoomDeletedMessage(id))
 }
