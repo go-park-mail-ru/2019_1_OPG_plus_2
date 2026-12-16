@@ -4,12 +4,11 @@ WORKDIR /app
 
 COPY go.mod .
 COPY go.sum .
-RUN go mod tidy
+RUN go mod download
 
+# The stage is the same in the Dockerfiles of all the services, so compose runs it only once.
 COPY . .
-RUN mkdir colors-game-service
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o colors-game-service/main -i cmd/game/game_server.go
-RUN cp config.json colors-game-service/config.json
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -p 1 -o bin/ ./cmd/auth ./cmd/cookiechecker ./cmd/core ./cmd/game
 
 
 FROM alpine:3.18
@@ -19,6 +18,7 @@ ENV COLORS_CONFIG_PATH="/root/colors-game-service"
 
 RUN apk --no-cache add ca-certificates
 WORKDIR /root/
-COPY --from=builder /app/colors-game-service ./colors-game-service
+COPY --from=builder /app/bin/game ./colors-game-service/main
+COPY --from=builder /app/config.json ./colors-game-service/config.json
 EXPOSE 8004
 ENTRYPOINT ["/root/colors-game-service/main"]
