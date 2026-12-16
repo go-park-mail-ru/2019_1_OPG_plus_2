@@ -11,7 +11,10 @@ import (
 	"2019_1_OPG_plus_2/internal/pkg/tsLogger"
 )
 
-var timeToKillRoom = 1 * time.Minute
+var (
+	timeToKillRoom = 1 * time.Minute
+	timeToReturn   = 15 * time.Second
+)
 
 type Message struct {
 	msg      []byte
@@ -30,6 +33,10 @@ type Room struct {
 	messageHandler chan Message
 	register       chan *Client
 	unregister     chan *Client
+	returnExpired  chan *Client
+
+	// The last connections of the players who are not here during the game.
+	absent map[string]*Client
 
 	closeRequest chan struct{}
 	done         chan struct{}
@@ -46,6 +53,8 @@ func newRoom(hub *Hub, id string) *Room {
 		messageHandler: make(chan Message),
 		register:       make(chan *Client),
 		unregister:     make(chan *Client),
+		returnExpired:  make(chan *Client),
+		absent:         make(map[string]*Client),
 		closeRequest:   make(chan struct{}, 1),
 		done:           make(chan struct{}),
 		clients:        make(map[*Client]bool),
@@ -69,6 +78,10 @@ func (r *Room) Run() {
 			r.hub.service.Log.LogTrace("Room %v: client disconnected: %v", r.id, client.username)
 			r.resetTimer()
 			r.disconnect(client)
+		case client := <-r.returnExpired:
+			if r.absent[client.username] == client {
+				r.forfeit(client.username)
+			}
 		case message := <-r.messageHandler:
 			r.resetTimer()
 			if !r.clients[message.feedback] {
@@ -121,11 +134,14 @@ func (r *Room) resetTimer() {
 }
 
 func (r *Room) handleIdle() {
-	if !r.gameModel.IsRunning() && len(r.clients) > 0 {
+	switch {
+	case r.gameModel.IsRunning():
+		r.forfeit(r.gameModel.players[r.gameModel.whoseTurn].Username)
+	case len(r.clients) > 0:
 		r.resetTimer()
-		return
+	default:
+		r.finished = true
 	}
-	r.finished = true
 }
 
 func (r *Room) drop(client *Client) {
@@ -139,10 +155,47 @@ func (r *Room) disconnect(client *Client) {
 		return
 	}
 	r.drop(client)
-	if client.registered && !r.gameModel.IsRunning() {
+	switch {
+	case !client.registered:
+	case !r.gameModel.IsRunning():
 		r.gameModel.RemovePlayer(client.username)
 		r.currentPlayersNum = len(r.gameModel.players)
+	case client.left:
+		r.forfeit(client.username)
+	default:
+		r.absent[client.username] = client
+		time.AfterFunc(timeToReturn, func() {
+			select {
+			case r.returnExpired <- client:
+			case <-r.done:
+			}
+		})
 	}
+}
+
+func (r *Room) forfeit(username string) {
+	players := r.gameModel.players
+	winner, loser := players[0], players[1]
+	if winner.Username == username {
+		winner, loser = loser, winner
+	}
+	r.finish(winner, loser)
+}
+
+func (r *Room) finish(winner models.RoomPlayer, loser models.RoomPlayer) {
+	inc, dec := db.DefaultScoreInc, db.DefaultScoreDec
+	err := db.UpdateScoresAndWinRate(winner.Username, loser.Username, inc, dec)
+	if err != nil {
+		r.hub.service.Log.LogErr("Room %v: database err: %v", r.id, err)
+		inc, dec = 0, 0
+	}
+	m, _ := json.Marshal(NewBroadcastEventMessage("win", map[string]interface{}{
+		"winner":    winner,
+		"score_inc": inc,
+		"score_dec": -dec,
+	}))
+	r.broadcastMsg(m)
+	r.finished = true
 }
 
 func (r *Room) send(client *Client, message interface{}) {
@@ -224,23 +277,10 @@ func (r *Room) performGameLogic(message Message) ([]byte, error) {
 		return nil, err
 	}
 	if r.gameModel.Check() {
-		err := db.UpdateScoresAndWinRate(
-			r.gameModel.players[r.gameModel.whoseTurn].Username,
-			r.gameModel.players[(r.gameModel.whoseTurn+1)%2].Username,
-			db.DefaultScoreInc,
-			db.DefaultScoreDec)
-		if err != nil {
-			r.hub.service.Log.LogErr("Room %v: database err: %v", r.id, err)
-			return nil, err
-		}
-		u := NewBroadcastEventMessage("win", map[string]interface{}{
-			"winner":    r.gameModel.players[r.gameModel.whoseTurn],
-			"score_inc": db.DefaultScoreInc,
-			"score_dec": -db.DefaultScoreDec,
-		})
-		msg, _ = json.Marshal(&u)
-		r.finished = true
-		return msg, nil
+		// The turn has passed to the winner: the one who colors the last cell loses.
+		players := r.gameModel.players
+		r.finish(players[r.gameModel.whoseTurn], players[(r.gameModel.whoseTurn+1)%len(players)])
+		return nil, nil
 	}
 
 	return msg, nil
@@ -280,6 +320,7 @@ func (r *Room) performRegisterLogic(message Message) ([]byte, error) {
 	client.registered = true
 
 	if isReturned {
+		delete(r.absent, client.username)
 		r.replaceClients(client)
 		if r.gameModel.IsRunning() {
 			// Only the returned player needs it: the others are already in the game.

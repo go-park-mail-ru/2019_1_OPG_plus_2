@@ -32,6 +32,8 @@ type Client struct {
 	room       *Room
 	conn       *websocket.Conn
 	registered bool
+	// The player has left on purpose, a page that is closed or reloaded sends another code.
+	left bool
 	// channel from which messages are sent via WS to browser or whatever
 	send chan []byte
 }
@@ -67,6 +69,7 @@ func (c *Client) readPump() {
 	for {
 		_, message, err := c.conn.ReadMessage()
 		if err != nil {
+			c.left = websocket.IsCloseError(err, websocket.CloseNormalClosure)
 			return
 		}
 		message = bytes.TrimSpace(bytes.Replace(message, newline, space, -1))
